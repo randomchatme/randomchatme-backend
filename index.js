@@ -36,9 +36,22 @@ const transcripts = new Map(); // roomId -> [{ from, text, at }]
 const reports = []; // [{ id, roomId, reason, transcript, reporterHash, at, reviewed }]
 const bans = new Map(); // ipHash -> expiresAt ms (Infinity = permanent)
 const rateState = new Map(); // socketId -> { count, windowStart }
+const blocks = new Map(); // ipHash -> Set<ipHash> this person has blocked
 
 function ipHash(ip) {
   return crypto.createHash('sha256').update(String(ip)).digest('hex');
+}
+
+// One-directional check is enough for "don't match me with them again", but we
+// check both ways so a block is mutual: once either side blocks, neither gets
+// re-paired with the other.
+function isBlockedPair(hashA, hashB) {
+  if (!hashA || !hashB) return false;
+  const setA = blocks.get(hashA);
+  if (setA && setA.has(hashB)) return true;
+  const setB = blocks.get(hashB);
+  if (setB && setB.has(hashA)) return true;
+  return false;
 }
 
 function isBanned(hash) {
@@ -65,9 +78,14 @@ function checkRate(id) {
 }
 
 function findMatch(socket, interest) {
+  const myHash = socket.data.ipHash;
   let idx = -1;
-  if (interest) idx = waiting.findIndex((w) => w.interest === interest);
-  if (idx === -1 && waiting.length) idx = 0;
+  if (interest) {
+    idx = waiting.findIndex((w) => w.interest === interest && !isBlockedPair(myHash, w.socket.data.ipHash));
+  }
+  if (idx === -1) {
+    idx = waiting.findIndex((w) => !isBlockedPair(myHash, w.socket.data.ipHash));
+  }
 
   if (idx === -1) {
     waiting.push({ socket, interest });
@@ -254,6 +272,23 @@ io.on('connection', (socket) => {
   });
 
   socket.on('skip', () => {
+    leaveRoom(socket);
+    socket.emit('status', { state: 'left' });
+  });
+
+  // Block: records a mutual "never match these two again" pair (keyed by
+  // ipHash, same identity the ban system uses), then leaves the room like a
+  // skip. Does not touch the `bans` map — this is a personal block, not a
+  // moderation ban, so it has no effect on who else the blocked person can
+  // talk to.
+  socket.on('block', () => {
+    const partnerId = paired.get(socket.id);
+    const partnerSocket = partnerId ? io.sockets.sockets.get(partnerId) : null;
+    if (partnerSocket && partnerSocket.data.ipHash) {
+      const mySet = blocks.get(socket.data.ipHash) || new Set();
+      mySet.add(partnerSocket.data.ipHash);
+      blocks.set(socket.data.ipHash, mySet);
+    }
     leaveRoom(socket);
     socket.emit('status', { state: 'left' });
   });
