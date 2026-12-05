@@ -18,6 +18,21 @@ const io = new Server(server, {
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || 'changeme'; // set a real one on Render!
+const START_TIME = Date.now();
+
+// Running counters for the admin dashboard's "AI Moderation / Content
+// Safety" panel. Incremented at the point each kind of message is accepted
+// or blocked — see the relevant socket handlers below.
+const moderationStats = {
+  textChecked: 0,
+  textBlocked: 0, // rule-based filter (filter.js): banned words, phone/email/url/social handles
+  imagesRelayed: 0,
+  imagesBlockedSize: 0, // server-side size cap rejection (separate from the client's own NSFW pre-check)
+  voiceRelayed: 0,
+  voiceBlockedSize: 0,
+  gifsRelayed: 0,
+  gifsBlockedHost: 0,
+};
 
 // Media payload caps (base64 string length, checked server-side regardless of
 // what the client claims to have already compressed/filtered).
@@ -231,8 +246,10 @@ io.on('connection', (socket) => {
       socket.emit('status', { state: 'rate_limited' });
       return;
     }
+    moderationStats.textChecked += 1;
     const clean = redact(String(text || '').slice(0, 1000));
     if (clean === null) {
+      moderationStats.textBlocked += 1;
       socket.emit('status', { state: 'blocked' });
       return;
     }
@@ -261,9 +278,11 @@ io.on('connection', (socket) => {
     const b64 = String(data || '');
     const dur = Number(duration) || 0;
     if (!b64 || b64.length > MAX_VOICE_B64 || dur > MAX_VOICE_SECONDS) {
+      moderationStats.voiceBlockedSize += 1;
       socket.emit('status', { state: 'blocked' });
       return;
     }
+    moderationStats.voiceRelayed += 1;
     const roomId = rooms.get(socket.id);
     const entry = {
       from: socket.id,
@@ -297,9 +316,11 @@ io.on('connection', (socket) => {
     }
     const b64 = String(data || '');
     if (!b64 || b64.length > MAX_IMAGE_B64) {
+      moderationStats.imagesBlockedSize += 1;
       socket.emit('status', { state: 'blocked' });
       return;
     }
+    moderationStats.imagesRelayed += 1;
     const roomId = rooms.get(socket.id);
     const entry = {
       from: socket.id,
@@ -400,9 +421,11 @@ io.on('connection', (socket) => {
     }
     const safeUrl = String(url || '');
     if (!GIF_HOST_RE.test(safeUrl)) {
+      moderationStats.gifsBlockedHost += 1;
       socket.emit('status', { state: 'blocked' });
       return;
     }
+    moderationStats.gifsRelayed += 1;
     const roomId = rooms.get(socket.id);
     const entry = { from: socket.id, type: 'gif', url: safeUrl, at: Date.now() };
     const t = transcripts.get(roomId) || [];
@@ -435,7 +458,11 @@ io.on('connection', (socket) => {
   });
 });
 
-app.get('/health', (req, res) => res.json({ ok: true, waiting: waiting.length }));
+app.get('/health', (req, res) => res.json({
+  ok: true,
+  waiting: waiting.length,
+  uptimeSeconds: Math.floor((Date.now() - START_TIME) / 1000),
+}));
 
 // Lightweight public endpoint for the landing-page "X log online hain" counter.
 // No auth needed — just a count, nothing identifying.
@@ -479,6 +506,54 @@ app.post('/admin/ban', requireAdmin, (req, res) => {
   if (!hash) return res.status(400).json({ error: 'hash required' });
   const expiresAt = hours ? Date.now() + Number(hours) * 3600 * 1000 : Infinity;
   bans.set(hash, expiresAt);
+  res.json({ ok: true });
+});
+
+// Real-time dashboard numbers: online users, active/waiting chats, the
+// moderation queue size, ban counts, server uptime/memory, and the content-
+// safety counters. Polled every few seconds by admin.html.
+app.get('/admin/stats', requireAdmin, (req, res) => {
+  let bannedPermanent = 0;
+  let bannedTemporary = 0;
+  for (const exp of bans.values()) {
+    if (exp === Infinity) bannedPermanent += 1;
+    else if (exp > Date.now()) bannedTemporary += 1;
+  }
+  const mem = process.memoryUsage();
+  res.json({
+    onlineUsers: io.engine.clientsCount,
+    waiting: waiting.length,
+    activeChats: Math.floor(paired.size / 2),
+    totalReports: reports.length,
+    unresolvedReports: reports.filter((r) => !r.reviewed).length,
+    bannedPermanent,
+    bannedTemporary,
+    uptimeSeconds: Math.floor((Date.now() - START_TIME) / 1000),
+    startedAt: START_TIME,
+    memoryMB: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+    moderation: moderationStats,
+  });
+});
+
+// List currently-active bans (expired temporary bans are pruned on read, same
+// as the live isBanned() check does for individual connections).
+app.get('/admin/bans', requireAdmin, (req, res) => {
+  const now = Date.now();
+  const list = [];
+  for (const [hash, expiresAt] of bans.entries()) {
+    if (expiresAt !== Infinity && expiresAt <= now) {
+      bans.delete(hash);
+      continue;
+    }
+    list.push({ hash, permanent: expiresAt === Infinity, expiresAt: expiresAt === Infinity ? null : expiresAt });
+  }
+  res.json(list);
+});
+
+app.post('/admin/unban', requireAdmin, (req, res) => {
+  const { hash } = req.body || {};
+  if (!hash) return res.status(400).json({ error: 'hash required' });
+  bans.delete(hash);
   res.json({ ok: true });
 });
 
