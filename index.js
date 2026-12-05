@@ -239,6 +239,20 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('typing', () => {
+    const partnerId = paired.get(socket.id);
+    if (!partnerId) return;
+    const partnerSocket = io.sockets.sockets.get(partnerId);
+    if (partnerSocket) partnerSocket.emit('typing');
+  });
+
+  socket.on('stop-typing', () => {
+    const partnerId = paired.get(socket.id);
+    if (!partnerId) return;
+    const partnerSocket = io.sockets.sockets.get(partnerId);
+    if (partnerSocket) partnerSocket.emit('stop-typing');
+  });
+
   socket.on('skip', () => {
     leaveRoom(socket);
     socket.emit('status', { state: 'left' });
@@ -268,6 +282,10 @@ io.on('connection', (socket) => {
 });
 
 app.get('/health', (req, res) => res.json({ ok: true, waiting: waiting.length }));
+
+// Lightweight public endpoint for the landing-page "X log online hain" counter.
+// No auth needed — just a count, nothing identifying.
+app.get('/stats', (req, res) => res.json({ online: io.engine.clientsCount }));
 
 // ---- minimal admin API, protected by ADMIN_KEY ----
 function requireAdmin(req, res, next) {
